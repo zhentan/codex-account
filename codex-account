@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Manage named Codex CLI profiles on a local Unix filesystem."""
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+
+HELP = """Usage: codex-account [command]
+
+  ls, list               List profiles (default). -> selected, * last used
+  create NAME            Create an empty profile
+  use NAME               Select the default profile
+  current                Print the selected profile name
+  path [NAME]            Print an existing profile's Codex home
+  run [ARGS...]          Launch Codex with the selected profile
+  NAME [ARGS...]         Launch a named profile, creating it if needed
+  -- NAME [ARGS...]      Launch a profile whose name matches a command
+  --pick [ARGS...]       Choose an existing profile in a terminal and launch
+  --status               Check each profile's saved login with Codex
+  delete NAME [--yes]    Delete local profile data (asks for confirmation)
+  install-shim           Install the optional codex symlink for PATH lookup
+  uninstall-shim         Remove the codex symlink and keep profiles
+  --list, -l             Print profile names in the original list format
+  --help, -h             Show this help
+
+First use: codex-account create work && codex-account use work
+Then:      codex-account run login
+Optional Bash/Zsh alias: alias codex='codex-account run'
+"""
+NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}", re.ASCII)
+CODEX_OPTIONS = ['-c', 'cli_auth_credentials_store="file"', '-c', 'forced_login_method="chatgpt"']
+
+
+class UsageError(ValueError):
+    pass
+
+
+def valid_name(name):
+    if not NAME.fullmatch(name):
+        raise UsageError("Use 1-32 lowercase letters, digits, underscores or hyphens, starting with a letter.")
+
+
+@contextmanager
+def private_directory(path, lock):
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError(f"Expected a directory owned by you, with no symlink: {path}")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError(f"Directory must be owned by you with permissions 0700: {path}")
+        try:
+            fcntl.flock(fd, lock)
+        except BlockingIOError:
+            raise ValueError(f"Profile is in use. Close its Codex sessions first: {path.name}") from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_state(path):
+    if path.is_symlink():
+        raise ValueError(f"Refusing a symlinked state file: {path}")
+    if not path.exists():
+        return {}
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or any(
+            not isinstance(v, str) or not NAME.fullmatch(v) for v in state.values()
+        ):
+            raise ValueError
+    except (ValueError, UnicodeError):
+        raise ValueError(f"Invalid profile selection file: {path}") from None
+    return state
+
+
+def save_state(path, state):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        try:
+            json.dump(state, tmp)
+            tmp.write("\n")
+            tmp.flush()
+            os.replace(tmp.name, path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+
+
+def codex_command():
+    for directory in os.get_exec_path():
+        binary = shutil.which("codex", path=directory or ".")
+        if not binary or os.path.samefile(binary, __file__):
+            continue
+        if Path(binary).resolve().name != "codex-account":
+            return [binary, *CODEX_OPTIONS]
+    raise FileNotFoundError("Install the real Codex CLI and keep its directory on PATH.")
+
+
+def profile_env(path):
+    return dict(os.environ, CODEX_HOME=str(path))
+
+
+def show_status(root, names):
+    command = codex_command()
+    result = 0
+    for name in names:
+        with private_directory(root / name, fcntl.LOCK_SH):
+            proc = subprocess.run(command + ["login", "status"], env=profile_env(root / name),
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if proc.returncode == 0:
+            status = "signed in"
+        elif b"Not logged in" in proc.stdout.splitlines():
+            status = "signed out"
+        else:
+            status = "unknown (run the profile with login status for details)"
+            result = 1
+        print(f"{name}\t{status}")
+    return result
+
+
+def pick(names):
+    with open("/dev/tty", "r") as reader, open("/dev/tty", "w") as tty:
+        for number, name in enumerate(names, 1):
+            print(f"{number}. {name}", file=tty)
+        print("Profile number: ", end="", file=tty, flush=True)
+        answer = reader.readline().strip()
+    if not answer.isascii() or not answer.isdigit() or not 1 <= int(answer) <= len(names):
+        raise ValueError("No profile selected.")
+    return names[int(answer) - 1]
+
+
+def manage_shim(home_dir, action, args):
+    if args:
+        raise UsageError(f"Usage: codex-account {action}")
+    source = Path(__file__).resolve()
+    link = home_dir / ".local/share/codex-account/shims/codex"
+    if (link.is_symlink() or link.exists()) and not (link.is_symlink() and link.resolve() == source):
+        raise ValueError(f"Unmanaged file at {link}. Move it aside before running {action}.")
+    if action == "install-shim":
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not link.is_symlink():
+            link.symlink_to(source)
+        print(f"Installed {link}")
+        print('Put this directory first on PATH in your shell or harness:')
+        print('export PATH="$HOME/.local/share/codex-account/shims:$PATH"')
+    elif link.is_symlink():
+        link.unlink()
+        print(f"Removed {link}")
+    else:
+        print("The codex symlink is already uninstalled.")
+    return 0
+
+
+def deletion_target(profile):
+    pending = profile.with_name(".deleting-" + profile.name)
+    if not pending.exists() and not pending.is_symlink():
+        return profile
+    if profile.exists() or profile.is_symlink():
+        raise ValueError(f"Both live and pending deletion directories exist for {profile.name}.")
+    return pending
+
+
+def main(args):
+    if Path(sys.argv[0]).name == "codex":
+        args = ["run", *args]
+    action, *args = args or ["ls"]
+    if action in ("-h", "--help"):
+        print(HELP, end="")
+        return 0
+    home_dir = Path(os.environ.get("HOME", ""))
+    if not home_dir.is_absolute() or not home_dir.is_dir():
+        raise ValueError("HOME must name an existing absolute directory.")
+    if action in ("install-shim", "uninstall-shim"):
+        return manage_shim(home_dir, action, args)
+    if action in ("ls", "list", "--list", "-l", "current", "--status") and args:
+        raise UsageError(f"{action} takes no arguments.")
+    if action in ("create", "use") and len(args) != 1:
+        raise UsageError(f"Usage: codex-account {action} NAME")
+    if action == "delete" and (len(args) not in (1, 2) or args[1:] not in ([], ["--yes"])):
+        raise UsageError("Usage: codex-account delete NAME [--yes]")
+    if action == "path" and len(args) > 1:
+        raise UsageError("Usage: codex-account path [NAME]")
+
+    if action == "--":
+        if not args:
+            raise UsageError("Usage: codex-account -- NAME [ARGS...]")
+        name, *args = args
+        action = "launch"
+    elif action in ("create", "use", "delete") or (action == "path" and args):
+        name, *args = args
+    elif action in ("ls", "list", "--list", "-l", "current", "path", "run", "--status", "--pick"):
+        name = None
+    else:
+        name, action = action, "launch"
+    if name is not None:
+        valid_name(name)
+
+    root = home_dir / ".codex-accounts"
+    state_path = root / ".selection.json"
+    os.umask(0o077)
+    if action in ("create", "launch"):
+        root.mkdir(mode=0o700, exist_ok=True)
+    if not root.exists() and not root.is_symlink():
+        if action in ("ls", "list", "-l", "--list", "--status"):
+            print("No accounts created yet. Start with: codex-account NAME login")
+            return 0
+        raise ValueError("No profiles yet. Run codex-account create NAME first.")
+
+    # A terminal prompt must not block other clients from selecting or launching a profile.
+    if action == "--pick":
+        with private_directory(root, fcntl.LOCK_SH):
+            names = profile_names(root)
+        if not names:
+            raise ValueError("No profiles to choose from. Run codex-account create NAME first.")
+        name = pick(names)
+
+    target = root / name if name is not None else None
+    confirmed = None
+    if action == "delete" and not args:
+        with private_directory(root, fcntl.LOCK_SH), private_directory(deletion_target(target), fcntl.LOCK_SH) as fd:
+            confirmed = os.fstat(fd)
+        if not sys.stdin.isatty():
+            raise ValueError("Deletion requires terminal confirmation or --yes.")
+        print(f"Delete local login, settings and history for {name}? Type {name} to confirm: ",
+              end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline().rstrip("\n") != name:
+            raise ValueError("Deletion cancelled.")
+
+    with private_directory(root, fcntl.LOCK_EX):
+        state = read_state(state_path)
+        if action in ("ls", "list", "-l", "--list", "--status"):
+            names = profile_names(root)
+            if not names:
+                print("No accounts created yet. Start with: codex-account NAME login")
+                return 0
+            if action == "--status":
+                return show_status(root, names)
+            for entry in names:
+                if action in ("-l", "--list"):
+                    print(entry)
+                else:
+                    arrow = "->" if state.get("selected") == entry else "  "
+                    last = " *" if state.get("last") == entry else ""
+                    print(f"{arrow} {entry}{last}")
+            if action in ("ls", "list"):
+                print("\n-> selected    * last used")
+            return 0
+        if name is None:
+            name = state.get("selected")
+            if not name or not (root / name).is_dir():
+                raise ValueError("No profile selected. Run codex-account use NAME first.")
+            target = root / name
+        pending = target.with_name(".deleting-" + name)
+        if action == "delete":
+            target = deletion_target(target)
+        elif pending.exists() or pending.is_symlink():
+            raise ValueError(f"Finish the interrupted deletion with: codex-account delete {name}")
+        if action == "create":
+            if target.exists() or target.is_symlink():
+                raise ValueError(f"Profile already exists: {name}")
+            target.mkdir(mode=0o700)
+            print(f"Created {name}. Sign in with: codex-account -- {name} login")
+            return 0
+        if action in ("launch", "run", "--pick"):
+            command = codex_command()
+        if action == "launch":
+            target.mkdir(mode=0o700, exist_ok=True)
+        if not target.exists() and not target.is_symlink():
+            raise ValueError(f"Unknown profile: {name}")
+        lock = fcntl.LOCK_EX | fcntl.LOCK_NB if action == "delete" else fcntl.LOCK_SH
+        with private_directory(target, lock) as profile_fd:
+            if action == "delete":
+                if confirmed and not os.path.samestat(confirmed, os.fstat(profile_fd)):
+                    raise ValueError("The profile changed during confirmation. Run delete again.")
+                save_state(state_path, {k: v for k, v in state.items() if v != name})
+                # A partially removed profile must never be launchable after an interruption.
+                if target != pending:
+                    target.rename(pending)
+                shutil.rmtree(pending)
+                print(f"Deleted local profile {name}.")
+            elif action == "use":
+                save_state(state_path, dict(state, selected=name))
+                print(f"Selected {name}.")
+            elif action == "path":
+                print(target)
+            elif action == "current":
+                print(name)
+            else:
+                save_state(state_path, dict(state, last=name))
+                # exec releases the registry lock and keeps the profile locked for this session.
+                os.set_inheritable(profile_fd, True)
+                os.execve(command[0], command + args, profile_env(target))
+    return 0
+
+
+def profile_names(root):
+    return sorted(p.name for p in root.iterdir()
+                  if NAME.fullmatch(p.name) and not p.is_symlink() and p.is_dir())
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except UsageError as error:
+        print(f"codex-account: {error}", file=sys.stderr)
+        sys.exit(2)
+    except (OSError, ValueError) as error:
+        print(f"codex-account: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
