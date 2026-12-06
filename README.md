@@ -4,8 +4,8 @@ Switch between named ChatGPT accounts in the Codex CLI. Each profile has its own
 
 ```console
 $ codex-account ls
-   personal *
--> work
+   personal *  signed out
+-> work        signed in
 
 -> selected    * last used
 ```
@@ -39,18 +39,18 @@ To use another account for a single command, run `codex-account personal login` 
 
 | Command | Behavior |
 | --- | --- |
-| `codex-account`, `ls`, `list` | List profiles in name order. An arrow marks the selected profile. A star marks the last profile launched. |
+| `codex-account`, `ls`, `list`, `-l`, `--list` | Show each profile's sign-in status in name order. An arrow marks the selected profile. A star marks the last profile launched. |
 | `create NAME` | Create an empty profile. Signing in is a separate step. |
 | `use NAME` / `current` | Set or print the selected profile. |
 | `run [ARGS...]` | Run the real Codex CLI with the selected profile. |
 | `NAME [ARGS...]` | Run a named profile once. All remaining arguments go to Codex. |
 | `-- NAME [ARGS...]` | Run any profile by name, including one named `ls`, `run`, or `use`. |
 | `--pick [ARGS...]` | Choose an existing profile by number in a terminal. Standard input stays available to Codex. |
-| `--status` | Ask Codex for the cached sign-in status of each profile. An unrecognized error is shown as unknown and returns a nonzero exit code. |
 | `path [NAME]` | Print the concrete directory for the selected or named profile. |
-| `--list`, `-l` | Use the original names-only list format, including the setup hint when empty. |
 | `delete NAME [--yes]` | Delete local login data, settings, and history. Type the name to confirm, or pass `--yes` for unattended deletion. |
 | `install-shim` / `uninstall-shim` | Create or remove the optional symlink named `codex`. |
+
+Listing checks each profile's saved login with `codex login status`. If a check fails unexpectedly, the list shows `unknown` for that profile and exits with status 1. Run `codex-account -- NAME login status` for details.
 
 Profile names start with a lowercase ASCII letter and can contain up to 32 lowercase letters, digits, underscores, or hyphens. Deleting the selected profile clears the selection. Choose another with `use`. The upstream ChatGPT account continues to exist.
 

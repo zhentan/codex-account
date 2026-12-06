@@ -16,7 +16,7 @@ from pathlib import Path
 
 HELP = """Usage: codex-account [command]
 
-  ls, list               List profiles (default). -> selected, * last used
+  ls, list, -l, --list   List profiles and sign-in status (default)
   create NAME            Create an empty profile
   use NAME               Select the default profile
   current                Print the selected profile name
@@ -25,11 +25,9 @@ HELP = """Usage: codex-account [command]
   NAME [ARGS...]         Launch a named profile, creating it if needed
   -- NAME [ARGS...]      Launch a profile whose name matches a command
   --pick [ARGS...]       Choose an existing profile in a terminal and launch
-  --status               Check each profile's saved login with Codex
   delete NAME [--yes]    Delete local profile data (asks for confirmation)
   install-shim           Install the optional codex symlink for PATH lookup
   uninstall-shim         Remove the codex symlink and keep profiles
-  --list, -l             Print profile names in the original list format
   --help, -h             Show this help
 
 First use: codex-account create work && codex-account use work
@@ -109,21 +107,41 @@ def profile_env(path):
     return dict(os.environ, CODEX_HOME=str(path))
 
 
-def show_status(root, names):
-    command = codex_command()
+def sign_in_status(profile, command):
+    with private_directory(profile, fcntl.LOCK_SH):
+        proc = subprocess.run(command + ["login", "status"], env=profile_env(profile),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if proc.returncode == 0:
+        return "signed in"
+    if b"Not logged in" in proc.stdout.splitlines():
+        return "signed out"
+    return "unknown"
+
+
+def list_profiles(root, state):
+    names = profile_names(root)
+    if not names:
+        print("No accounts created yet. Start with: codex-account NAME login")
+        return 0
+    try:
+        command = codex_command()
+    except FileNotFoundError as error:
+        print(f"codex-account: {error}", file=sys.stderr)
+        command = None
+    width = max(map(len, names)) + 2
     result = 0
     for name in names:
-        with private_directory(root / name, fcntl.LOCK_SH):
-            proc = subprocess.run(command + ["login", "status"], env=profile_env(root / name),
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if proc.returncode == 0:
-            status = "signed in"
-        elif b"Not logged in" in proc.stdout.splitlines():
-            status = "signed out"
-        else:
-            status = "unknown (run the profile with login status for details)"
+        try:
+            status = sign_in_status(root / name, command) if command else "unknown"
+        except (OSError, ValueError) as error:
+            print(f"codex-account: {error}", file=sys.stderr)
+            status = "unknown"
+        if status == "unknown":
             result = 1
-        print(f"{name}\t{status}")
+        arrow = "->" if state.get("selected") == name else "  "
+        label = name + (" *" if state.get("last") == name else "")
+        print(f"{arrow} {label:<{width}}  {status}")
+    print("\n-> selected    * last used")
     return result
 
 
@@ -173,6 +191,8 @@ def main(args):
     if Path(sys.argv[0]).name == "codex":
         args = ["run", *args]
     action, *args = args or ["ls"]
+    if action in ("list", "-l", "--list", "--status"):
+        action = "ls"
     if action in ("-h", "--help"):
         print(HELP, end="")
         return 0
@@ -181,7 +201,7 @@ def main(args):
         raise ValueError("HOME must name an existing absolute directory.")
     if action in ("install-shim", "uninstall-shim"):
         return manage_shim(home_dir, action, args)
-    if action in ("ls", "list", "--list", "-l", "current", "--status") and args:
+    if action in ("ls", "current") and args:
         raise UsageError(f"{action} takes no arguments.")
     if action in ("create", "use") and len(args) != 1:
         raise UsageError(f"Usage: codex-account {action} NAME")
@@ -197,7 +217,7 @@ def main(args):
         action = "launch"
     elif action in ("create", "use", "delete") or (action == "path" and args):
         name, *args = args
-    elif action in ("ls", "list", "--list", "-l", "current", "path", "run", "--status", "--pick"):
+    elif action in ("ls", "current", "path", "run", "--pick"):
         name = None
     else:
         name, action = action, "launch"
@@ -210,7 +230,7 @@ def main(args):
     if action in ("create", "launch"):
         root.mkdir(mode=0o700, exist_ok=True)
     if not root.exists() and not root.is_symlink():
-        if action in ("ls", "list", "-l", "--list", "--status"):
+        if action == "ls":
             print("No accounts created yet. Start with: codex-account NAME login")
             return 0
         raise ValueError("No profiles yet. Run codex-account create NAME first.")
@@ -235,25 +255,10 @@ def main(args):
         if sys.stdin.readline().rstrip("\n") != name:
             raise ValueError("Deletion cancelled.")
 
-    with private_directory(root, fcntl.LOCK_EX):
+    with private_directory(root, fcntl.LOCK_SH if action == "ls" else fcntl.LOCK_EX):
         state = read_state(state_path)
-        if action in ("ls", "list", "-l", "--list", "--status"):
-            names = profile_names(root)
-            if not names:
-                print("No accounts created yet. Start with: codex-account NAME login")
-                return 0
-            if action == "--status":
-                return show_status(root, names)
-            for entry in names:
-                if action in ("-l", "--list"):
-                    print(entry)
-                else:
-                    arrow = "->" if state.get("selected") == entry else "  "
-                    last = " *" if state.get("last") == entry else ""
-                    print(f"{arrow} {entry}{last}")
-            if action in ("ls", "list"):
-                print("\n-> selected    * last used")
-            return 0
+        if action == "ls":
+            return list_profiles(root, state)
         if name is None:
             name = state.get("selected")
             if not name or not (root / name).is_dir():

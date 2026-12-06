@@ -64,10 +64,11 @@ else:
         self.call("personal", "login")
         self.assertEqual(self.call("current").stdout, "work\n")
         self.assertEqual(self.call("path").stdout.strip(), str(self.root / "work"))
-        self.assertEqual(self.call("-l").stdout.splitlines(), ["personal", "work"])
         listing = self.call().stdout
-        self.assertEqual(listing, self.call("ls").stdout)
-        self.assertIn("   personal *\n-> work\n", listing)
+        for alias in ("ls", "list", "-l", "--list", "--status"):
+            with self.subTest(alias=alias):
+                self.assertEqual(listing, self.call(alias).stdout)
+        self.assertIn("   personal *  signed out\n-> work        signed in\n", listing)
         self.env["TEST_EXIT"] = "33"
         result = self.call("run", "exec", "", "two words", "--", input="my prompt", code=33)
         self.assertEqual(json.loads(result.stdout),
@@ -92,7 +93,7 @@ else:
         self.call("create", "work")
         self.call("run", code=1)
         self.call("current", code=1)
-        self.assertEqual(self.call("ls").stdout.splitlines()[0], "   work")
+        self.assertEqual(self.call("ls").stdout.splitlines()[0].split(), ["work", "signed", "in"])
 
     def test_profile_in_use_survives_switch_and_delete(self):
         self.call("create", "work")
@@ -138,7 +139,10 @@ else:
         self.call("work", code=1)
         link = self.root / "alias"
         link.symlink_to(target)
-        self.assertNotIn("alias", self.call("--list").stdout)
+        listing = self.call("--list", code=1)
+        self.assertNotIn("alias", listing.stdout)
+        self.assertRegex(listing.stdout, r"work +unknown")
+        self.assertIn("0700", listing.stderr)
         self.call("delete", "alias", "--yes", code=1)
         self.assertTrue(target.exists())
         self.root.chmod(0o755)
@@ -153,12 +157,21 @@ else:
     def test_login_status(self):
         for name in ("work", "personal", "broken"):
             self.call("create", name)
-        result = self.call("--status", code=1)
-        self.assertIn("work\tsigned in", result.stdout)
-        self.assertIn("personal\tsigned out", result.stdout)
-        self.assertIn("broken\tunknown", result.stdout)
+        result = self.call(code=1)
+        self.assertRegex(result.stdout, r"work +signed in")
+        self.assertRegex(result.stdout, r"personal +signed out")
+        self.assertRegex(result.stdout, r"broken +unknown")
         self.assertNotIn("private diagnostic", result.stdout + result.stderr)
         self.assertFalse((self.root / ".selection.json").exists())
+
+    def test_list_without_codex(self):
+        self.real.unlink()
+        self.assertIn("No accounts", self.call().stdout)
+        self.call("create", "work")
+        self.call("use", "work")
+        result = self.call(code=1)
+        self.assertRegex(result.stdout, r"-> work +unknown")
+        self.assertIn("real Codex CLI", result.stderr)
 
     def test_shim_routes_harness_and_uninstalls(self):
         self.call("install-shim")
