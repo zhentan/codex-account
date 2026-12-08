@@ -288,6 +288,8 @@ def manage_shim(home_dir, action, args, adapter):
     if (link.is_symlink() or link.exists()) and not (link.is_symlink() and link.resolve() == source):
         raise ValueError(f"Unmanaged file at {link}. Move it aside before running {action}.")
     if action == "install-shim":
+        if adapter.executable == "python3":
+            raise ValueError("The manager needs python3 on PATH. Run this plugin through agent-profile.")
         link.parent.mkdir(parents=True, exist_ok=True)
         if not link.is_symlink():
             link.symlink_to(source)

@@ -105,7 +105,9 @@ Configure the harness to use saved ChatGPT logins. Explicit API-key or workload-
 
 The symlink forwards every argument to the real CLI and uses the selected profile for that process. A missing selection produces an error. For a service, configure its PATH and restart it so it receives the change. A harness configured with an absolute executable path can point directly at `$HOME/.local/share/codex-account/shims/codex`.
 
-To undo the PATH integration, run `codex-account uninstall-shim` and remove the PATH entry from your shell or service configuration. If you chose the alias, remove its line and run `unalias codex` in the current shell. To remove the wrapper itself after uninstalling the link, remove the installed `codex-account` file. Profiles stay on disk.
+To remove just the Codex shim, run `codex-account uninstall-shim`. Keep the shim directory on PATH while you use other tool shims. If you chose the alias, remove its line and run `unalias codex` in the current shell.
+
+To uninstall the manager, run `agent-profile TOOL uninstall-shim` for each tool with an installed shim. Then remove the shim directory from your shell or service PATH and remove both installed entries, `agent-profile` and `codex-account`. Your profiles stay on disk.
 
 ## Profile storage
 

@@ -35,3 +35,5 @@ The two output paths should match. The shipped [Grok plugin](../plugins/grok/plu
 Status hooks have closed stdin and a five-second timeout. Write exactly one of `signed_in`, `signed_out`, or `unknown` to stdout and exit zero. Raw diagnostics stay private. Hook failures and invalid output display `unknown` and make the list exit nonzero. A missing hook displays `status unavailable` on a configured profile. A status check must be noninteractive, avoid model requests, and disclose no credentials. Codex and Claude have built-in parsers.
 
 Installed manifests and hooks are snapshots. To update, remove and add the plugin again, then reinstall its shim if needed. The registry is `~/.local/share/agent-profile/plugins`. Plugin removal preserves profile data. The tool does not load plugins from a project's working directory automatically.
+
+Plugins that run `python3` use `agent-profile TOOL run` directly. The manager reserves the `python3` shim name so its own interpreter remains reachable on PATH.

@@ -174,6 +174,16 @@ class MultiTool(unittest.TestCase):
         self.call("plugin", "remove", "grok")
         self.assertEqual(link.resolve(), self.bin / "grok")
 
+    def test_python_plugin_cannot_shadow_manager_interpreter(self):
+        source = self.home / "interpreter-plugin"
+        source.mkdir()
+        (source / "plugin.json").write_text(json.dumps({"schema": 1, "id": "py", "executable": "python3"}))
+        self.call("plugin", "add", source)
+        self.profile("py", "work")
+        self.assertEqual(self.call("py", "run", "-c", "print(42)").stdout, "42\n")
+        self.assertIn("python3", self.call("py", "install-shim", code=1).stderr)
+        self.assertFalse((self.shims / "python3").is_symlink())
+
     def test_external_adc_requires_explicit_private_configuration(self):
         self.call("plugin", "add", ROOT / "plugins/agy-adc")
         home = self.profile("agy-adc", "a")
