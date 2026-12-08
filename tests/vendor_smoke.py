@@ -63,6 +63,9 @@ def check():
         assert homes[0] != homes[1]
         if tool in ("codex", "claude"):
             assert invoke(cli, tool, "ls").count(b"signed out") == 2, tool
+        if tool == "codex":
+            listing = invoke("/usr/bin/env", "CODEX_API_KEY=offline-fixture", str(ROOT / "codex-account"))
+            assert listing.count(b"signed out") == 2
         if tool == "grok":
             for name in ("a", "b"):
                 invoke(cli, tool, name, "login", "--help")

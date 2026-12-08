@@ -153,7 +153,10 @@ class MultiTool(unittest.TestCase):
         a = self.profile("grok", "a")
         b = self.profile("grok", "b")
         self.call("grok", "install-shim")
-        self.assertEqual(json.loads(self.call("-p", cli="grok").stdout)[0], str(b))
+        self.env["FIXTURE_EXIT"] = "23"
+        result = self.call("-p", "", "two words", cli="grok", data="pipe", code=23)
+        self.assertEqual(json.loads(result.stdout), [str(b), ["-p", "", "two words"], "pipe", str(self.home)])
+        del self.env["FIXTURE_EXIT"]
         self.assertEqual(json.loads(self.call("grok", "a", "-p").stdout)[0], str(a))
         self.assertIn("status unavailable", self.call("grok", "ls").stdout)
         self.env["XAI_API_KEY"] = "fixture-override"
@@ -185,6 +188,8 @@ class MultiTool(unittest.TestCase):
         self.call("agy-adc", "run", "-p", code=1)
         config.chmod(0o600)
         self.assertEqual(json.loads(self.call("agy-adc", "run", "-p").stdout)[0], str(home))
+        self.call("agy-adc", "install-shim")
+        self.assertEqual(json.loads(self.call("-p", cli="agy").stdout)[0], str(home))
         self.env["GEMINI_API_KEY"] = "fixture-override"
         self.call("agy-adc", "run", "-p", code=1)
 
@@ -198,6 +203,10 @@ class MultiTool(unittest.TestCase):
             self.assertIn("unknown", self.call(tool, "ls", code=1).stdout)
             if tool == "codex":
                 self.assertIn(key, self.call("run", cli=self.legacy).stderr)
+                listing = self.call(cli=self.legacy)
+                self.assertIn("signed in", listing.stdout)
+                self.assertIn(key, listing.stderr)
+                self.assertNotIn(self.env[key], listing.stdout + listing.stderr)
             del self.env[key]
 
     def test_hook_snapshot_protocol_and_registry_validation(self):

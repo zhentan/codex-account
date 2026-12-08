@@ -2,7 +2,7 @@
 
 Switch between named ChatGPT accounts in the Codex CLI. Each profile has its own login, settings, and session history. Select a default once and use it from your terminal or from a harness that calls `codex exec`.
 
-V2 adds `agent-profile`. Each tool has an independent selection and optional command shim. Codex and Claude Code are bundled. Grok Build and Antigravity ADC are experimental, separately installed plugins. See the [support matrix and test evidence](docs/qualification.md).
+V2 adds `agent-profile`. Each tool has an independent selection and optional command shim. Codex and Claude Code are bundled. Grok Build and Antigravity ADC are separately installed plugins. Authenticated multi-account isolation is experimental for all four tools. See the [support matrix and test evidence](docs/qualification.md).
 
 ```console
 $ codex-account ls

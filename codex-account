@@ -81,7 +81,7 @@ def private_directory(path, lock):
         try:
             fcntl.flock(fd, lock)
         except BlockingIOError:
-            raise ValueError(f"Profile is in use. Close its Codex sessions first: {path.name}") from None
+            raise ValueError(f"Profile is in use. Close its sessions first: {path.name}") from None
         yield fd
     finally:
         os.close(fd)
@@ -202,11 +202,11 @@ class Adapter:
             raise ValueError("Missing, symlinked, or non-executable status hook.")
         return self.hook
 
-    def invocation(self, binary, profile, legacy=False):
+    def invocation(self, binary, profile):
         for key in self.conflicts:
             if os.environ.get(key):
                 message = f"{key} is set and can override the selected {self.id} identity."
-                if not legacy:
+                if PROGRAM != "codex-account":
                     raise ValueError(message)
                 print(f"codex-account: {message}", file=sys.stderr)
         if self.required:
@@ -455,8 +455,7 @@ def profile_commands(home_dir, adapter, args, generic):
             elif action == "current":
                 print(name)
             else:
-                command, env = adapter.invocation(binary, data_home(target, adapter),
-                                                  legacy=manager == "codex-account")
+                command, env = adapter.invocation(binary, data_home(target, adapter))
                 save_state(state_path, dict(state, last=name))
                 # exec releases the registry lock and keeps the profile locked for this session.
                 os.set_inheritable(profile_fd, True)
