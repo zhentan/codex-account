@@ -1,6 +1,8 @@
-# codex-account
+# codex-account and agent-profile
 
 Switch between named ChatGPT accounts in the Codex CLI. Each profile has its own login, settings, and session history. Select a default once and use it from your terminal or from a harness that calls `codex exec`.
+
+V2 adds `agent-profile`. Each tool has an independent selection and optional command shim. Codex and Claude Code are bundled. Grok Build and Antigravity ADC are separately installed plugins. Authenticated multi-account isolation is experimental for all four tools. See the [support matrix and test evidence](docs/qualification.md).
 
 ```console
 $ codex-account ls
@@ -19,10 +21,39 @@ git clone https://github.com/zhentan/codex-account.git
 cd codex-account
 mkdir -p "$HOME/.local/bin"
 install -m 755 codex-account "$HOME/.local/bin/codex-account"
+ln -s codex-account "$HOME/.local/bin/agent-profile"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-You can also run `./codex-account` from the checkout. Existing profiles in `~/.codex-accounts` work immediately. To upgrade, pull the checkout and repeat the `install -m 755` command.
+From the checkout, both `./codex-account` and `./agent-profile` work directly. For a v1 upgrade, replace the existing executable at its original path with the `install` command above, then create the `agent-profile` link once. Later upgrades only need the executable replaced. The existing Codex shim, profile directories and selection file work in place. Run `codex-account current` and `agent-profile codex current` to check the shared selection.
+
+## Use another tool
+
+```sh
+agent-profile plugin list
+agent-profile claude create work
+agent-profile claude use work
+agent-profile claude login
+agent-profile claude ls
+agent-profile claude install-shim
+export PATH="$HOME/.local/share/codex-account/shims:$PATH"
+claude -p "Summarize this diff"
+```
+
+`agent-profile TOOL run ARGS...` runs the selected profile. `agent-profile TOOL NAME ARGS...` makes a one-off launch. A bare vendor command on the shim PATH always forwards its arguments to the vendor. `login` in the generic command invokes the plugin's login flow when available. The v1 spelling `codex-account login` continues to select a profile literally named `login`.
+
+```sh
+agent-profile plugin add ./plugins/grok
+agent-profile grok create work
+agent-profile grok use work
+agent-profile grok login
+agent-profile grok run -p "Summarize this diff"
+agent-profile plugin remove grok
+```
+
+Adding a plugin copies its manifest and optional executable status hook into your private registry. Only install code you trust: a hook runs with your user permissions when listing profiles. Removing the plugin removes its managed shim and preserves its profiles for reinstallation. The [plugin guide](docs/plugins.md) includes a minimal working example.
+
+New tools keep each named profile in a private, uniquely named data directory under `~/.local/share/agent-profile/profiles-TOOL`. Use `agent-profile TOOL path [NAME]` to find it. Deleting and recreating a label gets a fresh path, including for Claude's directory-keyed macOS Keychain credentials. Local profile deletion does not revoke a remote account or remove external keychain entries. Close detached vendor daemons before deleting a profile.
 
 ## First session
 
@@ -70,11 +101,13 @@ export PATH="$HOME/.local/share/codex-account/shims:$PATH"
 codex exec "Summarize this repository"
 ```
 
-Configure the harness to use saved ChatGPT logins. Explicit API-key or workload-identity settings in its environment can take precedence over the saved account. [Codex automation authentication](https://developers.openai.com/codex/noninteractive)
+Configure the harness to use saved ChatGPT logins. Explicit API-key or workload-identity settings can take precedence over the saved account. The generic command refuses declared credential-environment conflicts and reports only the variable name. For v1 compatibility, the original Codex launcher and its existing `codex` shim warn and forward the environment. [Codex automation authentication](https://developers.openai.com/codex/noninteractive)
 
 The symlink forwards every argument to the real CLI and uses the selected profile for that process. A missing selection produces an error. For a service, configure its PATH and restart it so it receives the change. A harness configured with an absolute executable path can point directly at `$HOME/.local/share/codex-account/shims/codex`.
 
-To undo the PATH integration, run `codex-account uninstall-shim` and remove the PATH entry from your shell or service configuration. If you chose the alias, remove its line and run `unalias codex` in the current shell. To remove the wrapper itself after uninstalling the link, remove the installed `codex-account` file. Profiles stay on disk.
+To remove just the Codex shim, run `codex-account uninstall-shim`. Keep the shim directory on PATH while you use other tool shims. If you chose the alias, remove its line and run `unalias codex` in the current shell.
+
+To uninstall the manager, run `agent-profile TOOL uninstall-shim` for each tool with an installed shim. Then remove the shim directory from your shell or service PATH and remove both installed entries, `agent-profile` and `codex-account`. Your profiles stay on disk.
 
 ## Profile storage
 
@@ -84,6 +117,6 @@ Selection and last use are recorded under `~/.codex-accounts`. The last-used mar
 
 ## Development
 
-Run `python3 -m unittest discover -s tests` from the checkout. The tests use disposable homes and a stand-in Codex executable.
+Run `python3 -m unittest discover -s tests -v` from the checkout. The tests use disposable homes and stand-in vendor executables. The [qualification guide](docs/qualification.md) also gives the real-vendor offline command and the procedure for testing two disposable accounts.
 
 Released under the [MIT License](LICENSE).

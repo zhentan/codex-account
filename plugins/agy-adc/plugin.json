@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "agy-adc",
+  "executable": "agy",
+  "env": {"AGY_ADC_AUTH": "true", "GOOGLE_APPLICATION_CREDENTIALS": "{profile_dir}/adc.json"},
+  "required_file": "adc.json",
+  "conflicting_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+}

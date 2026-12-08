@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage named Codex CLI profiles on a local Unix filesystem."""
+"""Manage per-tool CLI profiles on a local Unix filesystem."""
 
 import fcntl
 import json
@@ -35,7 +35,29 @@ Then:      codex-account run login
 Optional Bash/Zsh alias: alias codex='codex-account run'
 """
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}", re.ASCII)
-CODEX_OPTIONS = ['-c', 'cli_auth_credentials_store="file"', '-c', 'forced_login_method="chatgpt"']
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
+MANAGERS = {"agent-profile", "codex-account"}
+PROGRAM = "codex-account" if Path(sys.argv[0]).name in ("codex", "codex-account") else "agent-profile"
+# Embedded so the existing single-file install and its shims can upgrade in place.
+BUNDLED = json.loads(r'''[
+  {"schema":1, "id":"codex", "executable":"codex",
+   "env":{"CODEX_HOME":"{profile_dir}"},
+   "prepend_args":["-c","cli_auth_credentials_store=\"file\"","-c","forced_login_method=\"chatgpt\""],
+   "login_args":["login"],
+   "conflicting_env":["CODEX_API_KEY","OPENAI_API_KEY","OPENAI_FEDERATION_RULE_ID","OPENAI_IDENTITY_TOKEN_FILE"]},
+  {"schema":1, "id":"claude", "executable":"claude",
+   "env":{"CLAUDE_CONFIG_DIR":"{profile_dir}"}, "login_args":["auth","login"],
+   "conflicting_env":["ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN",
+                      "ANTHROPIC_PROFILE","ANTHROPIC_FEDERATION_RULE_ID","ANTHROPIC_ORGANIZATION_ID",
+                      "CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY"]}
+]''')
+GENERIC_HELP = """Usage: agent-profile TOOL [command]
+       agent-profile plugin list | add DIRECTORY | remove ID
+
+Commands: ls, create NAME, use NAME, current, path [NAME], login,
+          run [ARGS...], NAME [ARGS...], -- NAME [ARGS...], --pick,
+          delete NAME [--yes], install-shim, uninstall-shim.
+Run agent-profile plugin list to see installed tools."""
 
 
 class UsageError(ValueError):
@@ -59,7 +81,7 @@ def private_directory(path, lock):
         try:
             fcntl.flock(fd, lock)
         except BlockingIOError:
-            raise ValueError(f"Profile is in use. Close its Codex sessions first: {path.name}") from None
+            raise ValueError(f"Profile is in use. Close its sessions first: {path.name}") from None
         yield fd
     finally:
         os.close(fd)
@@ -93,48 +115,150 @@ def save_state(path, state):
                 os.unlink(tmp.name)
 
 
-def codex_command():
+def real_executable(name):
     for directory in os.get_exec_path():
-        binary = shutil.which("codex", path=directory or ".")
+        binary = shutil.which(name, path=directory or ".")
         if not binary or os.path.samefile(binary, __file__):
             continue
-        if Path(binary).resolve().name != "codex-account":
-            return [binary, *CODEX_OPTIONS]
-    raise FileNotFoundError("Install the real Codex CLI and keep its directory on PATH.")
+        if Path(binary).resolve().name not in MANAGERS:
+            return binary
+    label = "Codex" if name == "codex" else name
+    raise FileNotFoundError(f"Install the real {label} CLI and keep its directory on PATH.")
 
 
-def profile_env(path):
-    return dict(os.environ, CODEX_HOME=str(path))
-
-
-def sign_in_status(profile, command):
-    with private_directory(profile, fcntl.LOCK_SH):
-        proc = subprocess.run(command + ["login", "status"], env=profile_env(profile),
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if proc.returncode == 0:
+def codex_status(check, profile):
+    if check.returncode == 0:
         return "signed in"
-    if b"Not logged in" in proc.stdout.splitlines():
+    if b"Not logged in" in check.stdout.splitlines():
         return "signed out"
     return "unknown"
 
 
-def list_profiles(root, state):
+def claude_status(check, profile):
+    try:
+        status = json.loads(check.stdout)
+    except ValueError:
+        return "unknown"
+    if not isinstance(status, dict) or status.get("configDirectory", str(profile)) != str(profile):
+        return "unknown"
+    if check.returncode == 0 and status.get("loggedIn") is True and status.get("authMethod") == "claude.ai":
+        return "signed in"
+    if check.returncode == 1 and status.get("loggedIn") is False:
+        return "signed out"
+    return "unknown"
+
+
+def hook_status(check, profile):
+    statuses = {b"signed_in": "signed in", b"signed_out": "signed out"}
+    return statuses.get(check.stdout.strip(), "unknown") if check.returncode == 0 else "unknown"
+
+
+BUNDLED_PROBES = {
+    "codex": (["login", "status"], subprocess.STDOUT, codex_status),
+    "claude": (["auth", "status", "--json"], subprocess.DEVNULL, claude_status),
+}
+
+
+class Adapter:
+    def __init__(self, spec, directory=None):
+        fields = {"schema", "id", "executable", "env", "prepend_args", "login_args",
+                  "status_hook", "conflicting_env", "required_file"}
+        if (not isinstance(spec, dict) or set(spec) - fields or
+                type(spec.get("schema")) is not int or spec["schema"] != 1):
+            raise ValueError("Invalid plugin fields or unsupported manifest schema.")
+        self.id = spec.get("id")
+        self.executable = spec.get("executable")
+        for name in (self.id, self.executable):
+            if not isinstance(name, str) or not NAME.fullmatch(name) or name in MANAGERS | {"plugin"}:
+                raise ValueError("Invalid or reserved plugin ID or executable.")
+        self.env = spec.get("env", {})
+        self.prefix = spec.get("prepend_args", [])
+        self.login = spec.get("login_args")
+        self.conflicts = spec.get("conflicting_env", [])
+        for field in (self.prefix, self.conflicts, self.login if self.login is not None else []):
+            if not isinstance(field, list) or not all(isinstance(v, str) and "\0" not in v for v in field):
+                raise ValueError("Plugin arguments and conflicting_env must be arrays of strings.")
+        if (not isinstance(self.env, dict) or not all(ENV_NAME.fullmatch(k) and isinstance(v, str)
+                and "\0" not in v for k, v in self.env.items())
+                or not all(ENV_NAME.fullmatch(k) for k in self.conflicts)):
+            raise ValueError("Invalid environment declaration.")
+        for value in [*self.env.values(), *self.prefix]:
+            if any(k != "profile_dir" for k in re.findall(r"\{([A-Za-z_][A-Za-z_0-9]*)\}", value)):
+                raise ValueError("Unknown plugin placeholder. Use {profile_dir}.")
+        self.required = spec.get("required_file")
+        if self.required is not None and (not isinstance(self.required, str) or
+                not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", self.required)):
+            raise ValueError("required_file must name a file directly inside the profile home.")
+        self.hook = None
+        if "status_hook" in spec:
+            hook = spec["status_hook"]
+            if not isinstance(hook, str) or not directory or not re.fullmatch(r"bin/[a-zA-Z0-9_-]+", hook):
+                raise ValueError("status_hook must name an executable in the plugin's bin/ directory.")
+            self.hook = directory / hook
+
+    def checked_hook(self):
+        if (self.hook.is_symlink() or self.hook.parent.is_symlink() or
+                not self.hook.is_file() or not os.access(self.hook, os.X_OK)):
+            raise ValueError("Missing, symlinked, or non-executable status hook.")
+        return self.hook
+
+    def invocation(self, binary, profile):
+        for key in self.conflicts:
+            if os.environ.get(key):
+                message = f"{key} is set and can override the selected {self.id} identity."
+                if PROGRAM != "codex-account":
+                    raise ValueError(message)
+                print(f"codex-account: {message}", file=sys.stderr)
+        if self.required:
+            file = profile / self.required
+            if file.is_symlink() or not file.is_file():
+                raise ValueError(f"Provision {self.required} in this profile before launching {self.id}.")
+            info = file.stat()
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError(f"{self.required} must be owned by you with private permissions.")
+        def expand(value):
+            return value.replace("{profile_dir}", str(profile))
+        env = os.environ.copy()
+        env.update({k: expand(v) for k, v in self.env.items()})
+        return [binary, *(expand(arg) for arg in self.prefix)], env
+
+    def status(self, binary, profile):
+        command, env = self.invocation(binary, profile)
+        if self.hook:
+            probe = [str(self.checked_hook()), *command]
+            stderr, decode = subprocess.DEVNULL, hook_status
+        elif self.id in BUNDLED_PROBES:
+            args, stderr, decode = BUNDLED_PROBES[self.id]
+            probe = command + args
+        else:
+            return "status unavailable"
+        try:
+            check = subprocess.run(probe, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=stderr, timeout=5)
+        except subprocess.TimeoutExpired:
+            return "unknown"
+        return decode(check, profile)
+
+
+def list_profiles(root, state, adapter):
     names = profile_names(root)
     if not names:
-        print("No accounts created yet. Start with: codex-account NAME login")
+        print(empty_message(adapter))
         return 0
     try:
-        command = codex_command()
+        command = real_executable(adapter.executable)
     except FileNotFoundError as error:
-        print(f"codex-account: {error}", file=sys.stderr)
+        print(f"{PROGRAM}: {error}", file=sys.stderr)
         command = None
     width = max(map(len, names)) + 2
     result = 0
     for name in names:
         try:
-            status = sign_in_status(root / name, command) if command else "unknown"
+            with private_directory(root / name, fcntl.LOCK_SH):
+                profile = data_home(root / name, adapter)
+                status = adapter.status(command, profile) if command else "unknown"
         except (OSError, ValueError) as error:
-            print(f"codex-account: {error}", file=sys.stderr)
+            print(f"{PROGRAM}: {error}", file=sys.stderr)
             status = "unknown"
         if status == "unknown":
             result = 1
@@ -156,14 +280,16 @@ def pick(names):
     return names[int(answer) - 1]
 
 
-def manage_shim(home_dir, action, args):
+def manage_shim(home_dir, action, args, adapter):
     if args:
-        raise UsageError(f"Usage: codex-account {action}")
+        raise UsageError(f"{action} takes no arguments.")
     source = Path(__file__).resolve()
-    link = home_dir / ".local/share/codex-account/shims/codex"
+    link = home_dir / ".local/share/codex-account/shims" / adapter.executable
     if (link.is_symlink() or link.exists()) and not (link.is_symlink() and link.resolve() == source):
         raise ValueError(f"Unmanaged file at {link}. Move it aside before running {action}.")
     if action == "install-shim":
+        if adapter.executable == "python3":
+            raise ValueError("The manager needs python3 on PATH. Run this plugin through agent-profile.")
         link.parent.mkdir(parents=True, exist_ok=True)
         if not link.is_symlink():
             link.symlink_to(source)
@@ -174,7 +300,7 @@ def manage_shim(home_dir, action, args):
         link.unlink()
         print(f"Removed {link}")
     else:
-        print("The codex symlink is already uninstalled.")
+        print(f"The {adapter.executable} symlink is already uninstalled.")
     return 0
 
 
@@ -187,32 +313,59 @@ def deletion_target(profile):
     return pending
 
 
-def main(args):
-    if Path(sys.argv[0]).name == "codex":
-        args = ["run", *args]
+def empty_message(adapter):
+    if adapter.id == "codex":
+        return "No accounts created yet. Start with: codex-account NAME login"
+    return f"No profiles yet. Start with: agent-profile {adapter.id} create NAME"
+
+
+def create_profile(target, adapter):
+    if adapter.id == "codex":
+        target.mkdir(mode=0o700)
+        return
+    with tempfile.TemporaryDirectory(prefix=".new-", dir=target.parent) as staging:
+        wrapper = Path(staging) / "profile"
+        wrapper.mkdir(mode=0o700)
+        tempfile.mkdtemp(prefix="home-", dir=wrapper)
+        wrapper.rename(target)
+
+
+def data_home(target, adapter):
+    if adapter.id == "codex":
+        return target
+    homes = list(target.glob("home-*"))
+    if len(homes) != 1:
+        raise ValueError(f"Expected one private data directory for {target.name}.")
+    with private_directory(homes[0], fcntl.LOCK_SH):
+        return homes[0]
+
+
+def profile_commands(home_dir, adapter, args, generic):
+    manager = f"agent-profile {adapter.id}" if generic or adapter.id != "codex" else "codex-account"
     action, *args = args or ["ls"]
     if action in ("list", "-l", "--list", "--status"):
         action = "ls"
     if action in ("-h", "--help"):
-        print(HELP, end="")
+        print(GENERIC_HELP if generic else HELP.rstrip())
         return 0
-    home_dir = Path(os.environ.get("HOME", ""))
-    if not home_dir.is_absolute() or not home_dir.is_dir():
-        raise ValueError("HOME must name an existing absolute directory.")
+    if generic and action == "login":
+        if adapter.login is None:
+            raise UsageError(f"{adapter.id} has no managed login command. See the plugin's setup instructions.")
+        action, args = "run", adapter.login + args
     if action in ("install-shim", "uninstall-shim"):
-        return manage_shim(home_dir, action, args)
+        return manage_shim(home_dir, action, args, adapter)
     if action in ("ls", "current") and args:
         raise UsageError(f"{action} takes no arguments.")
     if action in ("create", "use") and len(args) != 1:
-        raise UsageError(f"Usage: codex-account {action} NAME")
+        raise UsageError(f"Usage: {manager} {action} NAME")
     if action == "delete" and (len(args) not in (1, 2) or args[1:] not in ([], ["--yes"])):
-        raise UsageError("Usage: codex-account delete NAME [--yes]")
+        raise UsageError(f"Usage: {manager} delete NAME [--yes]")
     if action == "path" and len(args) > 1:
-        raise UsageError("Usage: codex-account path [NAME]")
+        raise UsageError(f"Usage: {manager} path [NAME]")
 
     if action == "--":
         if not args:
-            raise UsageError("Usage: codex-account -- NAME [ARGS...]")
+            raise UsageError(f"Usage: {manager} -- NAME [ARGS...]")
         name, *args = args
         action = "launch"
     elif action in ("create", "use", "delete") or (action == "path" and args):
@@ -224,23 +377,24 @@ def main(args):
     if name is not None:
         valid_name(name)
 
-    root = home_dir / ".codex-accounts"
+    root = home_dir / ".codex-accounts" if adapter.id == "codex" else (
+        home_dir / ".local/share/agent-profile" / ("profiles-" + adapter.id))
     state_path = root / ".selection.json"
     os.umask(0o077)
     if action in ("create", "launch"):
         root.mkdir(mode=0o700, exist_ok=True)
     if not root.exists() and not root.is_symlink():
         if action == "ls":
-            print("No accounts created yet. Start with: codex-account NAME login")
+            print(empty_message(adapter))
             return 0
-        raise ValueError("No profiles yet. Run codex-account create NAME first.")
+        raise ValueError(empty_message(adapter))
 
     # A terminal prompt must not block other clients from selecting or launching a profile.
     if action == "--pick":
         with private_directory(root, fcntl.LOCK_SH):
             names = profile_names(root)
         if not names:
-            raise ValueError("No profiles to choose from. Run codex-account create NAME first.")
+            raise ValueError(f"No profiles to choose from. Run {manager} create NAME first.")
         name = pick(names)
 
     target = root / name if name is not None else None
@@ -258,27 +412,30 @@ def main(args):
     with private_directory(root, fcntl.LOCK_SH if action == "ls" else fcntl.LOCK_EX):
         state = read_state(state_path)
         if action == "ls":
-            return list_profiles(root, state)
+            return list_profiles(root, state, adapter)
         if name is None:
             name = state.get("selected")
             if not name or not (root / name).is_dir():
-                raise ValueError("No profile selected. Run codex-account use NAME first.")
+                raise ValueError(f"No profile selected. Run {manager} use NAME first.")
             target = root / name
         pending = target.with_name(".deleting-" + name)
         if action == "delete":
             target = deletion_target(target)
         elif pending.exists() or pending.is_symlink():
-            raise ValueError(f"Finish the interrupted deletion with: codex-account delete {name}")
+            raise ValueError(f"Finish the interrupted deletion with: {manager} delete {name}")
         if action == "create":
             if target.exists() or target.is_symlink():
                 raise ValueError(f"Profile already exists: {name}")
-            target.mkdir(mode=0o700)
-            print(f"Created {name}. Sign in with: codex-account -- {name} login")
+            create_profile(target, adapter)
+            if manager == "codex-account":
+                print(f"Created {name}. Sign in with: codex-account -- {name} login")
+            else:
+                print(f"Created {name}.")
             return 0
         if action in ("launch", "run", "--pick"):
-            command = codex_command()
-        if action == "launch":
-            target.mkdir(mode=0o700, exist_ok=True)
+            binary = real_executable(adapter.executable)
+        if action == "launch" and not target.exists() and not target.is_symlink():
+            create_profile(target, adapter)
         if not target.exists() and not target.is_symlink():
             raise ValueError(f"Unknown profile: {name}")
         lock = fcntl.LOCK_EX | fcntl.LOCK_NB if action == "delete" else fcntl.LOCK_SH
@@ -296,14 +453,15 @@ def main(args):
                 save_state(state_path, dict(state, selected=name))
                 print(f"Selected {name}.")
             elif action == "path":
-                print(target)
+                print(data_home(target, adapter))
             elif action == "current":
                 print(name)
             else:
+                command, env = adapter.invocation(binary, data_home(target, adapter))
                 save_state(state_path, dict(state, last=name))
                 # exec releases the registry lock and keeps the profile locked for this session.
                 os.set_inheritable(profile_fd, True)
-                os.execve(command[0], command + args, profile_env(target))
+                os.execve(command[0], command + args, env)
     return 0
 
 
@@ -312,14 +470,108 @@ def profile_names(root):
                   if NAME.fullmatch(p.name) and not p.is_symlink() and p.is_dir())
 
 
+def read_manifest(directory):
+    manifest = directory / "plugin.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("Expected a regular plugin.json file.")
+    try:
+        return json.loads(manifest.read_bytes())
+    except (UnicodeError, ValueError):
+        raise ValueError("Invalid plugin.json.") from None
+
+
+def manage_plugins(home, registry, catalog, args):
+    if args == ["list"]:
+        for tool in sorted(catalog):
+            print(tool)
+        return 0
+    if len(args) != 2 or args[0] not in ("add", "remove"):
+        raise UsageError("Usage: agent-profile plugin list | add DIRECTORY | remove ID")
+    action, value = args
+    if action == "add":
+        source = Path(value).resolve()
+        spec = read_manifest(source)
+        adapter = Adapter(spec, source)
+        if any({adapter.id, adapter.executable} & {p.id, p.executable} for p in catalog.values()):
+            raise ValueError("Plugin ID or executable is already registered.")
+        with tempfile.TemporaryDirectory(prefix=".install-", dir=registry) as staging:
+            dest = Path(staging) / adapter.id
+            dest.mkdir(mode=0o700)
+            (dest / "plugin.json").write_text(json.dumps(spec), encoding="utf-8")
+            if adapter.hook:
+                (dest / "bin").mkdir(mode=0o700)
+                shutil.copyfile(adapter.checked_hook(), dest / spec["status_hook"])
+                (dest / spec["status_hook"]).chmod(0o700)
+            dest.rename(registry / adapter.id)
+        print(f"Installed plugin {adapter.id}.")
+    else:
+        if value not in catalog or not (registry / value).is_dir():
+            raise ValueError("Expected an installed external plugin ID.")
+        adapter = catalog[value]
+        link = home / ".local/share/codex-account/shims" / adapter.executable
+        if link.is_symlink() and link.resolve() == Path(__file__).resolve():
+            link.unlink()
+        with tempfile.TemporaryDirectory(prefix=".remove-", dir=registry) as staging:
+            (registry / value).rename(Path(staging) / value)
+        print(f"Removed plugin {value}.")
+    return 0
+
+
+def main(args):
+    invoked = Path(sys.argv[0]).name
+    generic = invoked == "agent-profile"
+    if generic and (not args or args[0] in ("--help", "-h")):
+        print(GENERIC_HELP)
+        return 0
+    if invoked == "codex-account" and args[:1] in (["-h"], ["--help"]):
+        print(HELP, end="")
+        return 0
+    home = Path(os.environ.get("HOME", ""))
+    if not home.is_absolute() or not home.is_dir():
+        raise ValueError("HOME must name an existing absolute directory.")
+    os.umask(0o077)
+    if generic:
+        tool, *args = args
+    elif invoked == "codex-account":
+        tool = "codex"
+    else:
+        tool, args = invoked, ["run", *args]
+    catalog = {spec["id"]: Adapter(spec) for spec in BUNDLED}
+    if tool == "codex":
+        return profile_commands(home, catalog[tool], args, generic)
+    base = home / ".local/share/agent-profile"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with private_directory(base, fcntl.LOCK_SH):
+        if tool == "claude":
+            return profile_commands(home, catalog[tool], args, generic)
+        registry = base / "plugins"
+        registry.mkdir(mode=0o700, exist_ok=True)
+        editing = generic and tool == "plugin" and args[:1] in (["add"], ["remove"])
+        with private_directory(registry, fcntl.LOCK_EX if editing else fcntl.LOCK_SH):
+            for name in profile_names(registry):
+                folder = registry / name
+                with private_directory(folder, fcntl.LOCK_SH):
+                    plugin = Adapter(read_manifest(folder), folder)
+                if plugin.id != name or name in catalog:
+                    raise ValueError("Inconsistent plugin registry.")
+                catalog[name] = plugin
+            if generic and tool == "plugin":
+                return manage_plugins(home, registry, catalog, args)
+            if not generic:
+                catalog = {p.executable: p for p in catalog.values()}
+            if tool not in catalog:
+                raise UsageError(f"Unknown tool: {tool}. Run agent-profile plugin list.")
+            return profile_commands(home, catalog[tool], args, generic)
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
     except UsageError as error:
-        print(f"codex-account: {error}", file=sys.stderr)
+        print(f"{PROGRAM}: {error}", file=sys.stderr)
         sys.exit(2)
     except (OSError, ValueError) as error:
-        print(f"codex-account: {error}", file=sys.stderr)
+        print(f"{PROGRAM}: {error}", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)
