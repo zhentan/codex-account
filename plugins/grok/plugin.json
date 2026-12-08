@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "grok",
+  "executable": "grok",
+  "env": {"GROK_HOME": "{profile_dir}"},
+  "prepend_args": ["--leader-socket", "{profile_dir}/leader.sock"],
+  "login_args": ["login"],
+  "conflicting_env": ["XAI_API_KEY", "GROK_AUTH_PROVIDER_COMMAND", "GROK_OIDC_ISSUER", "GROK_OIDC_CLIENT_ID"]
+}
