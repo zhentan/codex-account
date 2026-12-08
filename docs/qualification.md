@@ -2,6 +2,8 @@
 
 ## Support matrix
 
+For this v2 review, live two-account verification is deferred for Codex, Claude Code, Grok Build, and Antigravity enterprise ADC. Authenticated account isolation remains experimental for all four. Antigravity consumer OAuth is unsupported.
+
 Checked on Linux x86-64 on December 7, 2026. The CLI versions below were read from the installed binaries. The hardware-independent test suite exercises manager behavior with stand-ins. The separate Linux smoke test executes the real vendor binaries in an empty, network-isolated filesystem with no host home or user-session socket mounted.
 
 | Mode | Implementation and offline evidence | Live identity evidence |
@@ -9,7 +11,7 @@ Checked on Linux x86-64 on December 7, 2026. The CLI versions below were read fr
 | Codex CLI 0.174.0, ChatGPT file login | Bundled. Existing v1 home and shim preserved. The real CLI reports both empty profiles signed out, including through the v1 default list with a synthetic `CODEX_API_KEY` set. Existing v1 regressions and generic/legacy upgrade tests pass. | V2 multi-account isolation is experimental pending verification of two distinct request principals. |
 | Claude Code 2.1.310, subscription login | Bundled, experimental. Sets `CLAUDE_CONFIG_DIR`. The real `claude auth status --json` reports signed out for both empty profiles. Stand-in tests cover switching during a session, scoped logout, delete/recreate, and environment conflicts. | Two-account subscription isolation and macOS Keychain behavior have not been live-tested. |
 | Grok Build 1.0.5, browser login | External, experimental. Sets `GROK_HOME` and passes a distinct `--leader-socket` under each data directory. Two real offline leaders create separate sockets; after B exits, A still accepts connections. Login help works through the wrapper. No reliable offline sign-in probe has been qualified. | OAuth request principals, refresh, and live logout isolation have not been verified. |
-| Antigravity CLI 1.5.25, enterprise ADC | External, experimental. `AGY_ADC_AUTH=true` and a profile-specific `GOOGLE_APPLICATION_CREDENTIALS` path. Missing or insecure configuration prevents launch. Two simultaneous real `agy -p` negative controls failed using deliberately invalid configurations with no network. | Authenticated two-principal verification deferred. The negative controls establish no successful authentication. |
+| Antigravity CLI 1.5.25 and 1.5.26, enterprise ADC | External, experimental. `AGY_ADC_AUTH=true` and a profile-specific `GOOGLE_APPLICATION_CREDENTIALS` path. Missing or insecure configuration prevents launch. On each version, two concurrent `agy -p` processes exited 1 with deliberately invalid configurations and no network. | Authenticated two-principal verification deferred. |
 | Antigravity CLI 1.5.25, consumer OAuth | Unsupported. Google documents shared keyring sign-in. The installed CLI help and published reference did not establish a per-process consumer identity selector. | No consumer keyring login or logout was attempted. |
 
 ## What the vendors document
