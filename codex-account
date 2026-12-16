@@ -22,8 +22,8 @@ HELP = """Usage: codex-account [command]
   current                Print the selected profile name
   path [NAME]            Print an existing profile's Codex home
   run [ARGS...]          Launch Codex with the selected profile
-  NAME [ARGS...]         Launch a named profile, creating it if needed
-  -- NAME [ARGS...]      Launch a profile whose name matches a command
+  NAME [ARGS...]         Launch an existing named profile
+  -- NAME [ARGS...]      Launch an existing profile whose name matches a command
   --pick [ARGS...]       Choose an existing profile in a terminal and launch
   delete NAME [--yes]    Delete local profile data (asks for confirmation)
   install-shim           Install the optional codex symlink for PATH lookup
@@ -57,11 +57,14 @@ GENERIC_HELP = """Usage: agent-profile TOOL [command]
 Commands: ls, create NAME, use NAME, current, path [NAME], login,
           run [ARGS...], NAME [ARGS...], -- NAME [ARGS...], --pick,
           delete NAME [--yes], install-shim, uninstall-shim.
+Create a profile with 'create NAME' before launching it.
 Run agent-profile plugin list to see installed tools."""
 
 
 class UsageError(ValueError):
-    pass
+    def __init__(self, message, help_text=None):
+        super().__init__(message)
+        self.help_text = help_text
 
 
 def valid_name(name):
@@ -315,7 +318,7 @@ def deletion_target(profile):
 
 def empty_message(adapter):
     if adapter.id == "codex":
-        return "No accounts created yet. Start with: codex-account NAME login"
+        return "No accounts created yet. Start with: codex-account create NAME"
     return f"No profiles yet. Start with: agent-profile {adapter.id} create NAME"
 
 
@@ -342,11 +345,12 @@ def data_home(target, adapter):
 
 def profile_commands(home_dir, adapter, args, generic):
     manager = f"agent-profile {adapter.id}" if generic or adapter.id != "codex" else "codex-account"
+    help_text = GENERIC_HELP if generic else HELP.rstrip()
     action, *args = args or ["ls"]
     if action in ("list", "-l", "--list", "--status"):
         action = "ls"
     if action in ("-h", "--help"):
-        print(GENERIC_HELP if generic else HELP.rstrip())
+        print(help_text)
         return 0
     if generic and action == "login":
         if adapter.login is None:
@@ -363,16 +367,20 @@ def profile_commands(home_dir, adapter, args, generic):
     if action == "path" and len(args) > 1:
         raise UsageError(f"Usage: {manager} path [NAME]")
 
+    explicit_launch = False
     if action == "--":
         if not args:
             raise UsageError(f"Usage: {manager} -- NAME [ARGS...]")
         name, *args = args
         action = "launch"
+        explicit_launch = True
     elif action in ("create", "use", "delete") or (action == "path" and args):
         name, *args = args
     elif action in ("ls", "current", "path", "run", "--pick"):
         name = None
     else:
+        if not NAME.fullmatch(action):
+            raise UsageError(f"Unknown command or profile: {action}", help_text=help_text)
         name, action = action, "launch"
     if name is not None:
         valid_name(name)
@@ -381,12 +389,14 @@ def profile_commands(home_dir, adapter, args, generic):
         home_dir / ".local/share/agent-profile" / ("profiles-" + adapter.id))
     state_path = root / ".selection.json"
     os.umask(0o077)
-    if action in ("create", "launch"):
+    if action == "create":
         root.mkdir(mode=0o700, exist_ok=True)
     if not root.exists() and not root.is_symlink():
         if action == "ls":
             print(empty_message(adapter))
             return 0
+        if action == "launch" and not explicit_launch:
+            raise UsageError(f"Unknown command or profile: {name}", help_text=help_text)
         raise ValueError(empty_message(adapter))
 
     # A terminal prompt must not block other clients from selecting or launching a profile.
@@ -432,12 +442,14 @@ def profile_commands(home_dir, adapter, args, generic):
             else:
                 print(f"Created {name}.")
             return 0
+        if not target.exists() and not target.is_symlink():
+            if action == "launch" and not explicit_launch:
+                raise UsageError(f"Unknown command or profile: {name}", help_text=help_text)
+            if action == "launch":
+                raise ValueError(f"Unknown profile: {name}. Run {manager} create {name} first.")
+            raise ValueError(f"Unknown profile: {name}")
         if action in ("launch", "run", "--pick"):
             binary = real_executable(adapter.executable)
-        if action == "launch" and not target.exists() and not target.is_symlink():
-            create_profile(target, adapter)
-        if not target.exists() and not target.is_symlink():
-            raise ValueError(f"Unknown profile: {name}")
         lock = fcntl.LOCK_EX | fcntl.LOCK_NB if action == "delete" else fcntl.LOCK_SH
         with private_directory(target, lock) as profile_fd:
             if action == "delete":
@@ -569,6 +581,8 @@ if __name__ == "__main__":
         sys.exit(main(sys.argv[1:]))
     except UsageError as error:
         print(f"{PROGRAM}: {error}", file=sys.stderr)
+        if error.help_text:
+            print(f"\n{error.help_text.rstrip()}", file=sys.stderr)
         sys.exit(2)
     except (OSError, ValueError) as error:
         print(f"{PROGRAM}: {error}", file=sys.stderr)

@@ -40,7 +40,7 @@ export PATH="$HOME/.local/share/codex-account/shims:$PATH"
 claude -p "Summarize this diff"
 ```
 
-`agent-profile TOOL run ARGS...` runs the selected profile. `agent-profile TOOL NAME ARGS...` makes a one-off launch. A bare vendor command on the shim PATH always forwards its arguments to the vendor. `login` in the generic command invokes the plugin's login flow when available. The v1 spelling `codex-account login` continues to select a profile literally named `login`.
+`agent-profile TOOL run ARGS...` runs the selected profile. `agent-profile TOOL NAME ARGS...` makes a one-off launch of an existing profile. A bare vendor command on the shim PATH always forwards its arguments to the vendor. `login` in the generic command invokes the plugin's login flow when available. The v1 spelling `codex-account login` continues to launch an existing profile literally named `login`.
 
 ```sh
 agent-profile plugin add ./plugins/grok
@@ -64,7 +64,7 @@ codex-account run login
 codex-account run
 ```
 
-To use another account for a single command, run `codex-account personal login` and then `codex-account personal`. A named launch creates the profile on first use. You can run profiles side by side. Changing the default applies to future launches.
+To use another account for a single command, create it with `codex-account create personal`, then run `codex-account personal login` and `codex-account personal`. New profiles are only created with `create NAME`; unrecognized commands or profile names fail with help instead of creating a profile. You can run profiles side by side. Changing the default applies to future launches.
 
 ## Commands
 
@@ -74,8 +74,8 @@ To use another account for a single command, run `codex-account personal login` 
 | `create NAME` | Create an empty profile. Signing in is a separate step. |
 | `use NAME` / `current` | Set or print the selected profile. |
 | `run [ARGS...]` | Run the real Codex CLI with the selected profile. |
-| `NAME [ARGS...]` | Run a named profile once. All remaining arguments go to Codex. |
-| `-- NAME [ARGS...]` | Run any profile by name, including one named `ls`, `run`, or `use`. |
+| `NAME [ARGS...]` | Run an existing named profile once. All remaining arguments go to Codex. |
+| `-- NAME [ARGS...]` | Run any existing profile by name, including one named `ls`, `run`, or `use`. |
 | `--pick [ARGS...]` | Choose an existing profile by number in a terminal. Standard input stays available to Codex. |
 | `path [NAME]` | Print the concrete directory for the selected or named profile. |
 | `delete NAME [--yes]` | Delete local login data, settings, and history. Type the name to confirm, or pass `--yes` for unattended deletion. |

@@ -61,6 +61,7 @@ else:
         self.call("create", "work")
         self.call("create", "work", code=1)
         self.call("use", "work")
+        self.call("create", "personal")
         self.call("personal", "login")
         self.assertEqual(self.call("current").stdout, "work\n")
         self.assertEqual(self.call("path").stdout.strip(), str(self.root / "work"))
@@ -84,6 +85,7 @@ else:
         self.assertEqual(self.call("current").stdout, "ls\n")
 
     def test_deletion_and_confirmation(self):
+        self.call("create", "work")
         self.call("work", "login")
         self.call("use", "work")
         self.call("delete", "work", code=1)
@@ -215,3 +217,35 @@ else:
         finally:
             os.close(slave)
             os.close(master)
+
+    def test_unrecognized_argument_errors_with_help_without_creating_profile(self):
+        for bad_args in (("status",), ("remove", "work"), ("--unknown",), ("-z",), ("",), ("Work",)):
+            with self.subTest(phase="empty", bad_args=bad_args):
+                result = self.call(*bad_args, code=2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Unknown command or profile", result.stderr)
+                self.assertIn("Usage: codex-account", result.stderr)
+                self.assertFalse(self.root.exists())
+        self.call("create", "work")
+        self.real.unlink()
+        for bad_args in (("status",), ("remove", "work"), ("--unknown",)):
+            with self.subTest(phase="existing-root-no-binary", bad_args=bad_args):
+                result = self.call(*bad_args, code=2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Unknown command or profile", result.stderr)
+                self.assertIn("Usage: codex-account", result.stderr)
+                self.assertFalse((self.root / bad_args[0]).exists())
+
+    def test_explicit_double_dash_does_not_auto_create_profile(self):
+        empty = self.call("--", "missing", code=1)
+        self.assertEqual(empty.stdout, "")
+        self.assertIn("create", empty.stderr)
+        self.assertFalse(self.root.exists())
+        self.call("create", "work")
+        missing = self.call("--", "missing", code=1)
+        self.assertEqual(missing.stdout, "")
+        self.assertIn("codex-account create missing", missing.stderr)
+        self.assertFalse((self.root / "missing").exists())
+        self.call("create", "missing")
+        launched = self.call("--", "missing", "exec")
+        self.assertEqual(json.loads(launched.stdout)[0], str(self.root / "missing"))

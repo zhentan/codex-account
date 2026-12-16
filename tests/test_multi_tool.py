@@ -93,8 +93,11 @@ class MultiTool(unittest.TestCase):
         self.assertEqual(self.call("current", cli=self.legacy).stdout, "claude\n")
         self.assertIn("-> claude *", self.call("codex", "ls").stdout)
         self.assertEqual(json.loads(self.call("exec", cli="codex").stdout)[0], str(old))
-        self.call("login", cli=self.legacy)
-        self.assertTrue((root / "login").is_dir())  # v1 allows a profile named login
+        missing_login = self.call("login", cli=self.legacy, code=2)
+        self.assertIn("Usage: codex-account", missing_login.stderr)
+        self.assertFalse((root / "login").exists())
+        self.call("create", "login", cli=self.legacy)
+        self.assertEqual(json.loads(self.call("login", "exec", cli=self.legacy).stdout)[0], str(root / "login"))
 
     def test_concurrent_profiles_logout_delete_recreate_and_stdin(self):
         a = self.profile("claude", "a")
@@ -262,3 +265,21 @@ print("private stderr", file=sys.stderr)
         self.assertIn("symlinked", result.stderr)
         self.call("plugin", "remove", "test-tool")
         self.call("plugin", "remove", "codex", code=1)
+
+    def test_generic_unrecognized_argument_errors_with_help_without_creating_profile(self):
+        claude_root = self.home / ".local/share/agent-profile/profiles-claude"
+        for bad_args in (("typo",), ("--badflag",)):
+            with self.subTest(phase="empty", bad_args=bad_args):
+                result = self.call("claude", *bad_args, code=2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Unknown command or profile", result.stderr)
+                self.assertIn("Usage: agent-profile", result.stderr)
+                self.assertFalse(claude_root.exists())
+        self.profile("claude", "a")
+        result = self.call("claude", "typo", code=2)
+        self.assertIn("Unknown command or profile", result.stderr)
+        self.assertIn("Usage: agent-profile", result.stderr)
+        self.assertFalse((claude_root / "typo").exists())
+        explicit = self.call("claude", "--", "missing", code=1)
+        self.assertIn("agent-profile claude create missing", explicit.stderr)
+        self.assertFalse((claude_root / "missing").exists())
